@@ -1,0 +1,142 @@
+version: '3.8'
+
+# ─── Networks ────────────────────────────────────────────────────────────────
+networks:
+  app-network:
+    driver: bridge
+
+# ─── Volumes ─────────────────────────────────────────────────────────────────
+volumes:
+  mongo1-data:
+  mongo2-data:
+  mongo3-data:
+  rabbitmq-data:
+
+# ─── Services ────────────────────────────────────────────────────────────────
+services:
+
+  # ── MongoDB Replica Set (3 nodes) ─────────────────────────────────────────
+  # MongoDB transactions require a replica set. Three nodes give us a proper
+  # majority quorum so elections work correctly.
+  mongo1:
+    image: mongo:6
+    container_name: mongo1
+    command: mongod --replSet rs0 --bind_ip_all --port 27017
+    volumes:
+      - mongo1-data:/data/db
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mongo2:
+    image: mongo:6
+    container_name: mongo2
+    command: mongod --replSet rs0 --bind_ip_all --port 27017
+    volumes:
+      - mongo2-data:/data/db
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  mongo3:
+    image: mongo:6
+    container_name: mongo3
+    command: mongod --replSet rs0 --bind_ip_all --port 27017
+    volumes:
+      - mongo3-data:/data/db
+    networks:
+      - app-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Replica Set Initialiser (runs once, then exits) ────────────────────────
+  mongo-init:
+    image: mongo:6
+    container_name: mongo-init
+    depends_on:
+      mongo1:
+        condition: service_healthy
+      mongo2:
+        condition: service_healthy
+      mongo3:
+        condition: service_healthy
+    networks:
+      - app-network
+    volumes:
+      - ./mongo-init:/scripts
+    # The --host flag targets the primary candidate; the script handles retries.
+    command: >
+      mongosh --host mongo1:27017 --quiet /scripts/init-replica.js
+    restart: on-failure
+
+  # ── RabbitMQ ───────────────────────────────────────────────────────────────
+  rabbitmq:
+    image: rabbitmq:3.12-management
+    container_name: rabbitmq
+    ports:
+      - "5672:5672"    # AMQP
+      - "15672:15672"  # Management UI  →  http://localhost:15672  (guest/guest)
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    networks:
+      - app-network
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Auth Service ───────────────────────────────────────────────────────────
+  auth-service:
+    build:
+      context: ./auth-service
+    container_name: auth-service
+    ports:
+      - "3001:3001"
+    environment:
+      PORT: 3001
+      MONGO_URI: mongodb://mongo1:27017,mongo2:27017,mongo3:27017/authdb?replicaSet=rs0
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+      RELAY_POLL_INTERVAL_MS: 5000
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: unless-stopped
+
+  # ── Todo Service ───────────────────────────────────────────────────────────
+  todo-service:
+    build:
+      context: ./todo-service
+    container_name: todo-service
+    ports:
+      - "3002:3002"
+    environment:
+      PORT: 3002
+      MONGO_URI: mongodb://mongo1:27017,mongo2:27017,mongo3:27017/tododb?replicaSet=rs0
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+    depends_on:
+      mongo-init:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - app-network
+    restart: unless-stopped
